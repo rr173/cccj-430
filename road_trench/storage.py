@@ -593,6 +593,160 @@ CREATE TABLE IF NOT EXISTS paving_operations (
     created_at TEXT NOT NULL,
     PRIMARY KEY (work_order_id, operation_id)
 );
+
+-- ============================================================
+-- Closure permits (封道许可) for staggered temporary occupation
+-- ============================================================
+
+-- A single construction zone is supported.  Its row is created as DRAFT while
+-- the walking graph is registered; the first permit grant flips it to FIXED,
+-- after which the layout (nodes/edges) can never change again.
+CREATE TABLE IF NOT EXISTS permit_zones (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'FIXED')),
+    created_at TEXT NOT NULL,
+    fixed_at TEXT
+);
+
+-- Graph nodes.  STREET nodes are the street-facing entrances that must keep a
+-- route to an external exit; EXIT nodes are the external exits.  Node ids are
+-- unique within the single zone.
+CREATE TABLE IF NOT EXISTS permit_nodes (
+    zone_id TEXT NOT NULL REFERENCES permit_zones(id),
+    id TEXT NOT NULL,
+    node_type TEXT NOT NULL CHECK (node_type IN ('STREET', 'EXIT')),
+    label TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (zone_id, id)
+);
+
+-- Bidirectional walking connections.  An edge is either standalone
+-- (road_start_m/road_end_m NULL, an independent temporary walkway) or backed
+-- by one non-empty half-open road meter segment [road_start_m, road_end_m).
+-- A road-backed edge is only passable while every meter of the segment is
+-- OPEN under the existing road rules; one closed meter blocks every edge that
+-- references it (the same meter may back several edges).
+CREATE TABLE IF NOT EXISTS permit_edges (
+    zone_id TEXT NOT NULL REFERENCES permit_zones(id),
+    id TEXT NOT NULL,
+    from_node_id TEXT NOT NULL,
+    to_node_id TEXT NOT NULL,
+    road_start_m INTEGER CHECK (road_start_m IS NULL OR road_start_m >= 0),
+    road_end_m INTEGER CHECK (road_end_m IS NULL OR road_end_m > road_start_m),
+    label TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (zone_id, id),
+    CHECK (from_node_id <> to_node_id),
+    CHECK (
+        (road_start_m IS NULL AND road_end_m IS NULL)
+        OR (road_start_m IS NOT NULL AND road_end_m IS NOT NULL)
+    ),
+    FOREIGN KEY (zone_id, from_node_id) REFERENCES permit_nodes(zone_id, id),
+    FOREIGN KEY (zone_id, to_node_id) REFERENCES permit_nodes(zone_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_permit_edges_zone ON permit_edges(zone_id);
+
+-- Authority-registered current site shift.  A single-row table (id = 1); the
+-- shift only ever moves forward.
+CREATE TABLE IF NOT EXISTS permit_site_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    current_shift INTEGER NOT NULL CHECK (current_shift >= 0),
+    updated_at TEXT NOT NULL
+);
+
+-- Occupation applications submitted by the teams.  Each application is granted
+-- at most once: status moves SUBMITTED -> ISSUED.
+CREATE TABLE IF NOT EXISTS permit_applications (
+    id TEXT PRIMARY KEY,
+    contractor_id TEXT NOT NULL,
+    start_m INTEGER NOT NULL CHECK (start_m >= 0),
+    end_m INTEGER NOT NULL CHECK (end_m > start_m),
+    duration_shifts INTEGER NOT NULL CHECK (duration_shifts > 0),
+    window_start_shift INTEGER NOT NULL CHECK (window_start_shift >= 0),
+    window_end_shift INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SUBMITTED'
+        CHECK (status IN ('SUBMITTED', 'ISSUED')),
+    note TEXT,
+    created_at TEXT NOT NULL,
+    CHECK (window_end_shift >= window_start_shift)
+);
+
+CREATE INDEX IF NOT EXISTS idx_permit_applications_status
+    ON permit_applications(status);
+
+-- Granted permits.  Scheduled shifts are the fixed planned occupation
+-- [scheduled_start_shift, scheduled_start_shift + duration_shifts).  A permit
+-- is SCHEDULED until a successful START makes it ACTIVE; COMPLETED ends the
+-- actual occupation; CANCELLED releases the scheduled shifts before start.
+CREATE TABLE IF NOT EXISTS permits (
+    id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL UNIQUE REFERENCES permit_applications(id),
+    contractor_id TEXT NOT NULL,
+    start_m INTEGER NOT NULL CHECK (start_m >= 0),
+    end_m INTEGER NOT NULL CHECK (end_m > start_m),
+    duration_shifts INTEGER NOT NULL CHECK (duration_shifts > 0),
+    scheduled_start_shift INTEGER NOT NULL CHECK (scheduled_start_shift >= 0),
+    window_start_shift INTEGER NOT NULL,
+    window_end_shift INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SCHEDULED'
+        CHECK (status IN ('SCHEDULED', 'ACTIVE', 'COMPLETED', 'CANCELLED')),
+    grant_operation_id TEXT,
+    created_at TEXT NOT NULL,
+    started_at_shift INTEGER,
+    started_at TEXT,
+    completed_at_shift INTEGER,
+    completed_at TEXT,
+    cancelled_at_shift INTEGER,
+    cancelled_at TEXT,
+    cancel_operation_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_permits_status ON permits(status);
+CREATE INDEX IF NOT EXISTS idx_permits_contractor ON permits(contractor_id);
+
+-- One row per scheduled shift of each non-cancelled permit, so the planned
+-- closures can be queried by shift/team/meter without re-deriving intervals.
+CREATE TABLE IF NOT EXISTS permit_scheduled_shifts (
+    permit_id TEXT NOT NULL REFERENCES permits(id),
+    shift INTEGER NOT NULL CHECK (shift >= 0),
+    contractor_id TEXT NOT NULL,
+    start_m INTEGER NOT NULL,
+    end_m INTEGER NOT NULL,
+    PRIMARY KEY (permit_id, shift)
+);
+
+CREATE INDEX IF NOT EXISTS idx_permit_scheduled_shift
+    ON permit_scheduled_shifts(shift);
+
+-- Durable lifecycle events for permits (START / COMPLETE / CANCEL), keeping the
+-- cancellation and on-site history even after the occupation is released.
+CREATE TABLE IF NOT EXISTS permit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    permit_id TEXT NOT NULL REFERENCES permits(id),
+    event_type TEXT NOT NULL CHECK (event_type IN ('START', 'COMPLETE', 'CANCEL')),
+    shift INTEGER NOT NULL,
+    confirmed_by TEXT,
+    note TEXT,
+    operation_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_permit_events_permit ON permit_events(permit_id);
+
+-- Caller-supplied operation ids for grant / start / complete / cancel /
+-- shift advance.  Same operation_id with the same canonical request hash
+-- replays the stored result; a changed body or kind is a conflict.
+CREATE TABLE IF NOT EXISTS permit_operations (
+    operation_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    response_body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 

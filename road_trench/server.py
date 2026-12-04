@@ -27,11 +27,13 @@ if __package__ in (None, ""):
     from road_trench.errors import ApiError
     from road_trench.guidance import GuidanceService
     from road_trench.paving import PavingService
+    from road_trench.permit import PermitService
     from road_trench.service import DEFAULT_GUARANTEE_PER_METER, RoadService
 else:
     from .errors import ApiError
     from .guidance import GuidanceService
     from .paving import PavingService
+    from .permit import PermitService
     from .service import DEFAULT_GUARANTEE_PER_METER, RoadService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -60,11 +62,13 @@ class RoadHTTPServer(ThreadingHTTPServer):
         service: RoadService,
         guidance: GuidanceService | None = None,
         paving: PavingService | None = None,
+        permits: PermitService | None = None,
     ):
         super().__init__(address, handler_class)
         self.service = service
         self.guidance = guidance
         self.paving = paving
+        self.permits = permits
 
 
 class RoadHandler(BaseHTTPRequestHandler):
@@ -85,6 +89,12 @@ class RoadHandler(BaseHTTPRequestHandler):
         if self.server.paving is None:  # pragma: no cover - always wired in main
             raise ApiError(500, "PAVING_UNAVAILABLE", "paving service is not configured")
         return self.server.paving
+
+    @property
+    def permits(self) -> PermitService:
+        if self.server.permits is None:  # pragma: no cover - always wired in main
+            raise ApiError(500, "PERMIT_UNAVAILABLE", "permit service is not configured")
+        return self.server.permits
 
     # ------------------------------------------------------------- transport
 
@@ -203,6 +213,20 @@ class RoadHandler(BaseHTTPRequestHandler):
                     "POST /api/paving/work-orders/{work_order_id}/movements",
                     "POST /api/paving/work-orders/{work_order_id}/evidence",
                     "POST /api/paving/work-orders/{work_order_id}/batches/{batch_id}/status",
+                    "POST /api/permits/zone",
+                    "GET /api/permits/zone",
+                    "POST /api/permits/applications",
+                    "GET /api/permits/applications",
+                    "GET /api/permits/applications/{application_id}",
+                    "POST /api/permits/grants",
+                    "GET /api/permits",
+                    "GET /api/permits/{permit_id}",
+                    "POST /api/permits/{permit_id}/cancel",
+                    "POST /api/permits/{permit_id}/start",
+                    "POST /api/permits/{permit_id}/complete",
+                    "POST /api/permits/site/shift",
+                    "GET /api/permits/site",
+                    "GET /api/permits/shifts/{shift}",
                 ],
             }
 
@@ -240,6 +264,46 @@ class RoadHandler(BaseHTTPRequestHandler):
         # --------------------------------------------------------- paving GET
         if path == "/api/paving/work-orders":
             return {"work_orders": self.paving.list_work_orders()}
+
+        # --------------------------------------------------------- permit GET
+        if path == "/api/permits/zone":
+            return self.permits.zone_snapshot()
+        if path == "/api/permits/site":
+            return self.permits.site_snapshot()
+        if path == "/api/permits/applications":
+            return {"applications": self.permits.list_applications(self.query("status"))}
+        if path == "/api/permits":
+            return {
+                "permits": self.permits.list_permits(
+                    status=self.query("status"),
+                    contractor_id=self.query("contractor_id"),
+                )
+            }
+
+        parts = path.split("/")
+        # /api/permits/applications/{application_id}
+        if (
+            len(parts) == 5
+            and parts[1] == "api"
+            and parts[2] == "permits"
+            and parts[3] == "applications"
+        ):
+            return self.permits.get_application(parts[4])
+        # /api/permits/shifts/{shift}
+        if (
+            len(parts) == 5
+            and parts[1] == "api"
+            and parts[2] == "permits"
+            and parts[3] == "shifts"
+        ):
+            try:
+                shift = int(parts[4])
+            except ValueError as exc:
+                raise ApiError(400, "VALIDATION_ERROR", "shift path must be an integer") from exc
+            return self.permits.shift_plan(shift)
+        # /api/permits/{permit_id}
+        if len(parts) == 4 and parts[1] == "api" and parts[2] == "permits":
+            return self.permits.get_permit(parts[3])
 
         parts = path.split("/")
         # /api/paving/work-orders/{work_order_id}
@@ -345,6 +409,46 @@ class RoadHandler(BaseHTTPRequestHandler):
             return s.create_road_receipt(payload)
         if path == "/api/guarantee-payments":
             return s.record_guarantee_payment(payload)
+
+        # -------------------------------------------------------- permit POST
+        if path in {
+            "/api/permits/zone",
+            "/api/permits/applications",
+            "/api/permits/grants",
+            "/api/permits/site/shift",
+        } or (
+            len(path.split("/")) == 5
+            and path.split("/")[1:3] == ["api", "permits"]
+            and path.split("/")[4] in {"cancel", "start", "complete"}
+        ):
+            pm = self.permits
+        else:
+            pm = None
+        if pm is not None:
+            if path == "/api/permits/zone":
+                return pm.register_zone(payload)
+            if path == "/api/permits/applications":
+                return pm.submit_application(payload)
+            if path == "/api/permits/grants":
+                return pm.grant_batch(payload)
+            if path == "/api/permits/site/shift":
+                return pm.advance_shift(payload)
+
+            parts = path.split("/")
+            # /api/permits/{permit_id}/cancel | /start | /complete
+            if (
+                len(parts) == 5
+                and parts[1] == "api"
+                and parts[2] == "permits"
+                and parts[4] in {"cancel", "start", "complete"}
+            ):
+                permit_id = parts[3]
+                action = parts[4]
+                if action == "cancel":
+                    return pm.cancel_permit(permit_id, payload)
+                if action == "start":
+                    return pm.start_permit(permit_id, payload)
+                return pm.complete_permit(permit_id, payload)
 
         # -------------------------------------------------------- paving POST
         p = self.paving
@@ -528,8 +632,10 @@ def main(argv: list[str] | None = None) -> int:
     service = RoadService(args.db, rate_per_meter=args.rate)
     guidance = GuidanceService(service.db, service)
     paving = PavingService(service.db, service)
+    permits = PermitService(service.db, service)
     service.set_paving_service(paving)
-    server = RoadHTTPServer((args.host, args.port), RoadHandler, service, guidance, paving)
+    service.set_permit_service(permits)
+    server = RoadHTTPServer((args.host, args.port), RoadHandler, service, guidance, paving, permits)
 
     def stop_handler(_signum, _frame):
         raise KeyboardInterrupt

@@ -24,6 +24,13 @@
   精确枚举所有可行批次分配，给出各已铺米位可能批号与未放行批次占板的最小/最大值（即最多需备替换板数）；
   纳管米位须已安装且所有可能批次均放行才满足材料条件，材料失效在同一事务内使相关有效验收与开放计划失效
   （历史通行回执与担保账项保留），恢复后须重新验收；工单内变更用调用方操作编号幂等，全部状态随重启持久化。
+- 在同一后端上新增**封道许可**子系统（`road_trench/permit.py` + `permit_solver.py`，详见 [PERMITS.md](PERMITS.md)）：
+  登记单个施工区的双向步行连接图（沿街入口/对外出口，连接可为独立便道或关联道路非空米段，后者整段 OPEN 才可通行），
+  配置在首批许可核发后固定；队伍提交含米段、班次数与开工窗口的占道申请，管理方整批核发时按申请 id 排序取
+  开工班次字典序最小的可行错峰方案（同队同班不重叠、每个班次每处沿街入口都能走到出口），整批有解才发；
+  新许可限当前班次起 24 班内、视野内有效许可与本批合计 ≤12、每申请仅核发一次；未开工可取消并释放预定班次；
+  现场开工按当下道路状态与所有仍在施工的占道复核同队占用与沿街保通，失败保持待开工，实际占道持续到确认完工
+  （可超预定窗口、跨重启），活跃封闭在米段查询与导行道路联动中即时生效，紧急关停不受保通阻拦。
 
 ## 运行
 
@@ -134,6 +141,25 @@ python3 sample_paving.py
 python3 -m unittest tests.test_paving -v
 ```
 
+### 封道许可（错峰临时占道）
+
+```bash
+cd /workspace
+python3 sample_permits.py
+```
+
+该脚本在临时目录启动真实 HTTP 服务（含一次进程重启），用 36 项检查演示封道许可接口（详见 [PERMITS.md](PERMITS.md)）：
+
+1. 两条替代通路（各自关联一段道路米段，另有入口间独立便道）各自可封、但同班会完全断路，整批核发时求解器自动把两支队伍排到不同班次（字典序最小开工序列），无解批次一张不发；
+2. 上一班超时未完工时，下一份许可到点开工被保通/同队复核拒绝且保持待开工，上一份确认完工后下一份才成功开工；实际占道可超预定窗口并跨重启持续，米段查询与导行道路联动即时反映封闭；
+3. 未开工许可取消后释放预定班次并保留记录、操作编号重放/同号改内容冲突、24 班视野与 12 项上限、重启后状态完整保留。
+
+封道许可规则单元/HTTP 测试：
+
+```bash
+python3 -m unittest tests.test_permits -v
+```
+
 导行接口一览（完整调用说明与保证算法见 [GUIDANCE.md](GUIDANCE.md)）：
 
 | 方法 | 路径 | 作用 |
@@ -193,6 +219,20 @@ python3 -m unittest discover -s /workspace/tests -v
 | POST | `/api/paving/work-orders/{id}/evidence` | 为已登记移动补交批次凭据（无解则拒绝并保留原状态） |
 | POST | `/api/paving/evidence/{evidence_id}/revoke` | 撤销一条已录凭据 |
 | POST | `/api/paving/work-orders/{id}/batches/{batch_id}/status` | 批次放行/隔离/重新放行 |
+| POST | `/api/permits/zone` | 一次性登记施工区步行图（首批核发后固定） |
+| GET | `/api/permits/zone` | 施工区快照与连接当前可用性 |
+| POST | `/api/permits/applications` | 队伍提交占道申请 |
+| GET | `/api/permits/applications` | 申请列表（可按 status 过滤） |
+| GET | `/api/permits/applications/{id}` | 单个申请及其许可关联 |
+| POST | `/api/permits/grants` | 整批核发相容许可（字典序最小错峰，调用方操作编号幂等） |
+| GET | `/api/permits` | 许可列表（可按 status/contractor_id 过滤） |
+| GET | `/api/permits/{id}` | 许可详情：预定班次、现场事件、是否实际占道 |
+| POST | `/api/permits/{id}/start` | 现场报开工（同队/保通复核，失败保持待开工） |
+| POST | `/api/permits/{id}/complete` | 确认完工，解除实际占道 |
+| POST | `/api/permits/{id}/cancel` | 取消未开工许可并释放预定班次 |
+| POST | `/api/permits/site/shift` | 登记当前班次（只能前移） |
+| GET | `/api/permits/site` | 当前班次与计数、活跃占道 |
+| GET | `/api/permits/shifts/{shift}` | 某班次封闭米段与沿街保通核对 |
 
 ## 典型调用流程
 
@@ -403,20 +443,25 @@ curl -s 'http://127.0.0.1:8080/api/segments?start_m=0&end_m=4' | python3 -m json
 road_trench/
   __init__.py
   errors.py       # API 错误类型
-  storage.py      # SQLite schema、连接和事务（含 guidance_* 导行表与 paving_* 铺板表）
-  service.py      # 全部业务规则、台账和查询快照（含连接内道路 OPEN 判定与铺板材料条件闸门）
+  storage.py      # SQLite schema、连接和事务（含 guidance_* 导行表、paving_* 铺板表与 permit_* 封道许可表）
+  service.py      # 全部业务规则、台账和查询快照（含连接内道路 OPEN 判定、铺板材料条件闸门与许可实际占道叠加）
   guidance.py     # 现场导行：布局/小组/指令/回执、保证送达 oracle 与 HTTP 业务
   paving_solver.py# 预制铺板：纯批次分配求解器（可行终态枚举、可能批号、未放行上下界）
   paving.py       # 预制铺板：工单/移动/凭据/批次服务、材料条件与验收失效联动
+  permit_solver.py# 封道许可：纯连通性判定与字典序最小错峰排班求解器
+  permit.py       # 封道许可：施工区/申请/核发/取消/现场开工完工/查询服务
   server.py       # 标准库 HTTP 路由和启动入口
 sample_concurrency.py   # 可复现并发验收 + 巡检更正样例
 sample_guidance.py      # 现场导行可复现演示（交叉锁/封路回执/重启，45 项检查）
 sample_paving.py        # 预制铺板可复现演示（混堆补证改变两处米位验收资格/隔离失效/重启，30 项检查）
+sample_permits.py       # 封道许可可复现演示（两替代通路错峰核发/上一班超时现场处理/取消/重启，36 项检查）
 verify_restart.py       # 进程重启持久化验证
 GUIDANCE.md             # 现场导行接口调用说明与保证算法
 PAVING.md               # 预制铺板批次追溯接口调用说明与求解/材料条件规则
+PERMITS.md              # 封道许可接口调用说明与排班/保通/现场复核规则
 tests/test_service_rules.py
 tests/test_guidance.py   # 导行规则、oracle、HTTP、并发与重启测试
 tests/test_paving.py     # 铺板求解器、服务规则、验收联动、并发不变量与重启/HTTP 测试
+tests/test_permits.py    # 封道许可求解器、服务规则、HTTP、并发、导行联动与重启测试
 README.md
 ```

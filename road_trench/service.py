@@ -250,6 +250,13 @@ class RoadService:
     def _paving(self) -> Optional[Any]:
         return getattr(self, "paving", None)
 
+    def set_permit_service(self, permit: Any) -> None:
+        """Wire the optional closure-permit subsystem used for active closures."""
+        self.permit = permit
+
+    def _permit(self) -> Optional[Any]:
+        return getattr(self, "permit", None)
+
     def valid_acceptance_covers(self, conn: sqlite3.Connection, meter: int) -> bool:
         row = conn.execute(
             """
@@ -1778,11 +1785,13 @@ class RoadService:
 
     # ------------------------------------------------------------------ queries
 
-    def meter_access_state(self, conn: sqlite3.Connection, meter: int) -> str:
-        """Return the exact ``access.state`` of one meter as ``meter_snapshot``.
+    def road_rule_access_state(self, conn: sqlite3.Connection, meter: int) -> str:
+        """Road openness from the existing rules only (inspection / acceptance /
+        maintainer receipts / reopenings), ignoring closure-permit occupations.
 
-        Runs on a caller-owned connection so guidance reads/writes can evaluate
-        road openness inside the same transaction/snapshot as their own state.
+        This is the base-map predicate used when scheduling permits and when
+        evaluating road-backed permit connections; it also matches the state a
+        freshly created database without the permit subsystem would compute.
         """
         if not _is_int(meter) or meter < 0:
             raise ApiError(400, "VALIDATION_ERROR", "meter must be a non-negative integer")
@@ -1854,6 +1863,24 @@ class RoadService:
         if latest_is_close:
             return "CLOSED"
         return "PLANNED_READY"
+
+    def meter_access_state(self, conn: sqlite3.Connection, meter: int) -> str:
+        """Return the effective ``access.state`` of one meter.
+
+        Runs on a caller-owned connection so guidance/permit reads and writes
+        can evaluate road openness inside the same transaction/snapshot as
+        their own state.  When the closure-permit subsystem reports an active
+        physical occupation of the meter, the effective state is
+        ``CLOSED_PERMIT_OCCUPATION`` regardless of the underlying road rules;
+        otherwise the existing road-rule state is returned unchanged.
+        """
+        rule_state = self.road_rule_access_state(conn, meter)
+        permit_service = self._permit()
+        if permit_service is not None:
+            active = permit_service.meter_under_active_permit(conn, meter)
+            if active:
+                return "CLOSED_PERMIT_OCCUPATION"
+        return rule_state
 
     def meter_snapshot(self, meter: int) -> Dict[str, Any]:
         if not _is_int(meter) or meter < 0:
@@ -2002,6 +2029,13 @@ class RoadService:
             if paving_service is not None:
                 paving_info = paving_service.material_condition(conn, meter)
 
+            # Closure-permit subsystem: an ACTIVE permit physically occupies the
+            # meter until completion, independent of the road-rule state below.
+            permit_service = self._permit()
+            active_permits: List[Dict[str, Any]] = []
+            if permit_service is not None:
+                active_permits = permit_service.meter_under_active_permit(conn, meter)
+
             active_reopenings = [r for r in reopenings if r["status"] == "OPEN"]
             blocking_inspections = [
                 i for i in inspections
@@ -2063,6 +2097,18 @@ class RoadService:
                     )
                     can_open = False
 
+            road_rule_state = state
+            if active_permits:
+                # Actual occupation by a still-open closure permit dominates the
+                # road-rule state for every downstream consumer (meter query,
+                # guidance road-linked channels, on-site start re-checks).
+                state = "CLOSED_PERMIT_OCCUPATION"
+                reason = (
+                    "an active closure permit physically occupies this meter until "
+                    "its completion is confirmed"
+                )
+                can_open = False
+
             return {
                 "meter": meter,
                 "rate_per_meter": self.rate,
@@ -2070,6 +2116,7 @@ class RoadService:
                     "state": state,
                     "reason": reason,
                     "can_confirm_open": can_open,
+                    "road_rule_state": road_rule_state,
                     "active_reopening_ids": [r["id"] for r in active_reopenings],
                     "blocking_inspection_ids": [i["id"] for i in blocking_inspections],
                     "valid_acceptance_ids": [a["id"] for a in valid_acceptances],
@@ -2092,6 +2139,7 @@ class RoadService:
                 "additional_charges": charges,
                 "refund_claims": refund_claims,
                 "ledger": ledger,
+                "active_permit_occupations": active_permits,
             }
         finally:
             conn.close()
