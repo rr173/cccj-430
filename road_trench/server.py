@@ -25,9 +25,11 @@ if __package__ in (None, ""):
     # ``python /path/to/road_trench/server.py``.
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from road_trench.errors import ApiError
+    from road_trench.guidance import GuidanceService
     from road_trench.service import DEFAULT_GUARANTEE_PER_METER, RoadService
 else:
     from .errors import ApiError
+    from .guidance import GuidanceService
     from .service import DEFAULT_GUARANTEE_PER_METER, RoadService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -49,9 +51,16 @@ class RoadHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address: tuple[str, int], handler_class, service: RoadService):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        handler_class,
+        service: RoadService,
+        guidance: GuidanceService | None = None,
+    ):
         super().__init__(address, handler_class)
         self.service = service
+        self.guidance = guidance
 
 
 class RoadHandler(BaseHTTPRequestHandler):
@@ -60,6 +69,12 @@ class RoadHandler(BaseHTTPRequestHandler):
     @property
     def service(self) -> RoadService:
         return self.server.service
+
+    @property
+    def guidance(self) -> GuidanceService:
+        if self.server.guidance is None:  # pragma: no cover - always wired in main
+            raise ApiError(500, "GUIDANCE_UNAVAILABLE", "guidance service is not configured")
+        return self.server.guidance
 
     # ------------------------------------------------------------- transport
 
@@ -166,6 +181,12 @@ class RoadHandler(BaseHTTPRequestHandler):
                     "POST /api/road-receipts",
                     "GET /api/meters/{meter}",
                     "GET /api/segments/{start_m}/{end_m}",
+                    "POST /api/guidance/venues",
+                    "GET /api/guidance/venues",
+                    "GET /api/guidance/venues/{venue_id}",
+                    "POST /api/guidance/venues/{venue_id}/groups",
+                    "POST /api/guidance/venues/{venue_id}/commands",
+                    "POST /api/guidance/commands/{command_id}/receipts",
                 ],
             }
 
@@ -195,6 +216,15 @@ class RoadHandler(BaseHTTPRequestHandler):
                 meter=self.query_int("meter"),
                 limit=self.query_int("limit") or 200,
             )
+
+        # ------------------------------------------------------- guidance GET
+        if path == "/api/guidance/venues":
+            return self.guidance.list_venues()
+
+        parts = path.split("/")
+        # /api/guidance/venues/{venue_id}
+        if len(parts) == 5 and parts[1] == "api" and parts[2] == "guidance" and parts[3] == "venues":
+            return self.guidance.venue_state(parts[4])
 
         parts = path.split("/")
         # /api/meters/{meter}
@@ -286,6 +316,71 @@ class RoadHandler(BaseHTTPRequestHandler):
         if path == "/api/guarantee-payments":
             return s.record_guarantee_payment(payload)
 
+        # ------------------------------------------------------ guidance POST
+        g = self.guidance
+        if path == "/api/guidance/venues":
+            # A full layout payload registers and enables the venue atomically;
+            # a bare {id,name} creates a DRAFT for incremental registration.
+            if any(key in payload for key in ("waiting_points", "wait_nodes", "exits", "exit_nodes", "channels")):
+                return g.register_venue(payload)
+            return g.create_venue_draft(payload)
+
+        parts = path.split("/")
+        # /api/guidance/venues/{venue_id}/nodes
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "guidance"
+            and parts[3] == "venues"
+            and parts[5] == "nodes"
+        ):
+            return g.add_node(parts[4], payload)
+        # /api/guidance/venues/{venue_id}/channels
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "guidance"
+            and parts[3] == "venues"
+            and parts[5] == "channels"
+        ):
+            return g.add_channel(parts[4], payload)
+        # /api/guidance/venues/{venue_id}/enable
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "guidance"
+            and parts[3] == "venues"
+            and parts[5] == "enable"
+        ):
+            return g.enable_venue(parts[4])
+        # /api/guidance/venues/{venue_id}/groups  (admit a group)
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "guidance"
+            and parts[3] == "venues"
+            and parts[5] == "groups"
+        ):
+            return g.admit_group(parts[4], payload)
+        # /api/guidance/venues/{venue_id}/commands  (dispatch one command)
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "guidance"
+            and parts[3] == "venues"
+            and parts[5] == "commands"
+        ):
+            return g.dispatch_command(parts[4], payload)
+        # /api/guidance/commands/{command_id}/receipts
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "guidance"
+            and parts[3] == "commands"
+            and parts[5] == "receipts"
+        ):
+            return g.apply_receipt(parts[4], payload)
+
         parts = path.split("/")
         # /api/inspections/{id}/correct
         if (
@@ -352,7 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     service = RoadService(args.db, rate_per_meter=args.rate)
-    server = RoadHTTPServer((args.host, args.port), RoadHandler, service)
+    guidance = GuidanceService(service.db, service)
+    server = RoadHTTPServer((args.host, args.port), RoadHandler, service, guidance)
 
     def stop_handler(_signum, _frame):
         raise KeyboardInterrupt

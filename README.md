@@ -11,6 +11,12 @@
 - 维护者确认实际 `OPEN/CLOSE` 回执；开放必须满足验收有效且无已确认重开。
 - 迟到巡检发现未解决沉降时，验收和计划开放在同一事务内失效；历史通行事件保留。复核为误报后也必须重新巡检并重新验收。
 - 所有状态保存在 SQLite 文件中，进程重启后可继续处理；并发写通过 `BEGIN IMMEDIATE`、WAL、唯一约束和进程内幂等键锁保证一致性。
+- 在同一后端上新增**现场导行**子系统（`road_trench/guidance.py`，详见 [GUIDANCE.md](GUIDANCE.md)）：
+  预登记最多 7 个入口/等候点、3 个出口和通道方向（通道可关联道路非空米段且须全段 `OPEN`）；
+  小组同进同出、操作编号幂等；指令单组单通道，下发后保留组/通道（含反向）/目的预留/出发点占用；
+  回执 `ARRIVED/RETURNED` 首次生效、重放不重复、冲突不覆盖，未决指令不因重启或封路失效；
+  以「每种未决落定结果下逐组合法通行的最多送达数」的最小值作为保证送达组数，
+  接纳要求全员可达、下发要求保证数不下降，并在同一快照中给出各组位置、未决指令、占用/预留、保证数和可下发下一步。
 
 ## 运行
 
@@ -81,6 +87,40 @@ python3 verify_restart.py
 ```
 
 该脚本启动第一个服务创建数据后终止进程，再用同一 SQLite 文件启动第二个服务，验证占用、验收、释放和余额仍在，并在重启后继续确认 OPEN 回执和缺陷追加。
+
+### 现场导行（临时等候点调度）
+
+```bash
+python3 sample_guidance.py
+```
+
+该脚本在临时目录启动真实 HTTP 服务，用 45 项检查演示新增的现场导行接口（详见 [GUIDANCE.md](GUIDANCE.md)）：
+
+1. 交叉锁小场地：一条表面上目的点还有空位、下发后最坏结果会卡死其他组的指令被
+   `GUARANTEE_WOULD_DROP` 拒绝（保证送达组数 2→0），查询给出安全顺序；
+2. 道路联动通道在指令下发与回执之间被 `CLOSE` 关停：旧指令仍可接受 `ARRIVED/RETURNED`，
+   新道路下发被 `ROAD_SEGMENT_NOT_OPEN` 拒绝，独立通道上的其他组继续导行，无路组存在时暂停接纳；
+3. 操作编号重放/同号改内容冲突、回执幂等/冲突、不共享资源指令同时在途、进程重启后未决指令仍可结清。
+
+导行规则单元/HTTP 测试：
+
+```bash
+python3 -m unittest tests.test_guidance -v
+```
+
+导行接口一览（完整调用说明与保证算法见 [GUIDANCE.md](GUIDANCE.md)）：
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| POST | `/api/guidance/venues` | 一次性登记并启用场地完整布局（或仅建 DRAFT） |
+| GET | `/api/guidance/venues` | 场地列表与计数 |
+| GET | `/api/guidance/venues/{venue_id}` | 同一快照：各组位置、未决指令、点已占/预留、保证送达数、可下发下一步 |
+| POST | `/api/guidance/venues/{venue_id}/nodes` | 草稿场地增加 WAIT/EXIT 节点（启用后冻结） |
+| POST | `/api/guidance/venues/{venue_id}/channels` | 草稿场地增加通道（可关联非空道路米段） |
+| POST | `/api/guidance/venues/{venue_id}/enable` | 校验并启用场地，布局随即固定 |
+| POST | `/api/guidance/venues/{venue_id}/groups` | 接纳小组（调用方 `operation_id`；入口占位 + 全员可达保证） |
+| POST | `/api/guidance/venues/{venue_id}/commands` | 下发一张单组单通道指令（占用/道路/资源/保证数不下降闸门） |
+| POST | `/api/guidance/commands/{command_id}/receipts` | 回执 `ARRIVED` / `RETURNED`，首次结果为准 |
 
 ### 规则单元测试
 
@@ -330,11 +370,15 @@ curl -s 'http://127.0.0.1:8080/api/segments?start_m=0&end_m=4' | python3 -m json
 road_trench/
   __init__.py
   errors.py       # API 错误类型
-  storage.py      # SQLite schema、连接和事务
-  service.py      # 全部业务规则、台账和查询快照
+  storage.py      # SQLite schema、连接和事务（含 guidance_* 导行表）
+  service.py      # 全部业务规则、台账和查询快照（含连接内道路 OPEN 判定）
+  guidance.py     # 现场导行：布局/小组/指令/回执、保证送达 oracle 与 HTTP 业务
   server.py       # 标准库 HTTP 路由和启动入口
 sample_concurrency.py   # 可复现并发验收 + 巡检更正样例
+sample_guidance.py      # 现场导行可复现演示（交叉锁/封路回执/重启，45 项检查）
 verify_restart.py       # 进程重启持久化验证
+GUIDANCE.md             # 现场导行接口调用说明与保证算法
 tests/test_service_rules.py
+tests/test_guidance.py   # 导行规则、oracle、HTTP、并发与重启测试
 README.md
 ```

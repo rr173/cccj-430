@@ -1680,6 +1680,83 @@ class RoadService:
 
     # ------------------------------------------------------------------ queries
 
+    def meter_access_state(self, conn: sqlite3.Connection, meter: int) -> str:
+        """Return the exact ``access.state`` of one meter as ``meter_snapshot``.
+
+        Runs on a caller-owned connection so guidance reads/writes can evaluate
+        road openness inside the same transaction/snapshot as their own state.
+        """
+        if not _is_int(meter) or meter < 0:
+            raise ApiError(400, "VALIDATION_ERROR", "meter must be a non-negative integer")
+
+        active_reopening = conn.execute(
+            """
+            SELECT 1 FROM reopenings
+            WHERE status = 'OPEN' AND start_m <= ? AND end_m > ?
+            LIMIT 1
+            """,
+            (meter, meter),
+        ).fetchone()
+        if active_reopening is not None:
+            return "BLOCKED_REOPEN"
+
+        blocking_inspection = conn.execute(
+            """
+            SELECT 1 FROM inspections
+            WHERE status = 'VALID' AND result = 'SETTLEMENT_UNRESOLVED'
+              AND start_m <= ? AND end_m > ?
+            LIMIT 1
+            """,
+            (meter, meter),
+        ).fetchone()
+        if blocking_inspection is not None:
+            return "BLOCKED_SETTLEMENT"
+
+        valid_acceptance = conn.execute(
+            """
+            SELECT 1 FROM acceptances
+            WHERE status = 'VALID' AND start_m <= ? AND end_m > ?
+            LIMIT 1
+            """,
+            (meter, meter),
+        ).fetchone()
+        if valid_acceptance is None:
+            return "CLOSED_NO_VALID_ACCEPTANCE"
+
+        # Mirror meter_snapshot's event aggregation: latest event per valid
+        # plan decides OPEN/CLOSE; the newest OPEN across plans wins.
+        event_rows = conn.execute(
+            """
+            SELECT e.plan_id AS plan_id, e.action AS action, e.rowid AS seq
+            FROM road_events e
+            JOIN opening_plans op ON op.id = e.plan_id
+            JOIN acceptances a ON a.id = op.acceptance_id
+            WHERE a.status = 'VALID'
+              AND op.start_m <= ? AND op.end_m > ?
+              AND e.start_m <= ? AND e.end_m > ?
+            ORDER BY e.rowid
+            """,
+            (meter, meter, meter, meter),
+        ).fetchall()
+        latest_by_plan: Dict[str, tuple[str, int]] = {}
+        for row in event_rows:
+            latest_by_plan[row["plan_id"]] = (row["action"], int(row["seq"]))
+
+        open_seq: Optional[int] = None
+        latest_is_close = False
+        for action, seq in latest_by_plan.values():
+            if action == "OPEN":
+                if open_seq is None or seq > open_seq:
+                    open_seq = seq
+            else:
+                latest_is_close = True
+
+        if open_seq is not None:
+            return "OPEN"
+        if latest_is_close:
+            return "CLOSED"
+        return "PLANNED_READY"
+
     def meter_snapshot(self, meter: int) -> Dict[str, Any]:
         if not _is_int(meter) or meter < 0:
             raise ApiError(400, "VALIDATION_ERROR", "meter must be a non-negative integer")

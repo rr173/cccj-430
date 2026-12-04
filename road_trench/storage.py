@@ -318,6 +318,148 @@ CREATE TABLE IF NOT EXISTS reviews (
 
 CREATE INDEX IF NOT EXISTS idx_reviews_target
     ON reviews(target_type, target_id);
+
+-- ============================================================
+-- On-site guidance (现场导行) at the rear of the trench works
+-- ============================================================
+
+-- A guidance venue is pre-registered with its layout.  One-shot registration
+-- creates an ENABLED venue; incremental registration stays DRAFT until enable.
+-- Once ENABLED the layout (nodes/channels) is frozen.
+CREATE TABLE IF NOT EXISTS guidance_venues (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'ENABLED')),
+    created_at TEXT NOT NULL,
+    enabled_at TEXT
+);
+
+-- Nodes are either WAIT points (entrances / temporary waiting points, with a
+-- person capacity) or EXITS (terminal, no capacity and never a transit node).
+-- Node ids are unique within a venue (composite primary key).
+CREATE TABLE IF NOT EXISTS guidance_nodes (
+    venue_id TEXT NOT NULL REFERENCES guidance_venues(id),
+    id TEXT NOT NULL,
+    node_type TEXT NOT NULL CHECK (node_type IN ('WAIT', 'EXIT')),
+    capacity INTEGER CHECK (
+        (node_type = 'EXIT' AND capacity IS NULL)
+        OR (node_type = 'WAIT' AND capacity IS NOT NULL AND capacity > 0)
+    ),
+    label TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (venue_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_guidance_nodes_venue ON guidance_nodes(venue_id);
+
+-- Channels connect two registered nodes.  A channel is either independent of
+-- the trench (road_start_m/road_end_m NULL) or corresponds to one non-empty
+-- half-open road meter segment [road_start_m, road_end_m); such a channel may
+-- only carry a command while every meter of the segment is in the existing
+-- interface's OPEN state.
+CREATE TABLE IF NOT EXISTS guidance_channels (
+    venue_id TEXT NOT NULL REFERENCES guidance_venues(id),
+    id TEXT NOT NULL,
+    from_node_id TEXT NOT NULL,
+    to_node_id TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('ONE_WAY', 'BIDIRECTIONAL')),
+    road_start_m INTEGER CHECK (road_start_m IS NULL OR road_start_m >= 0),
+    road_end_m INTEGER CHECK (road_end_m IS NULL OR road_end_m > road_start_m),
+    label TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (venue_id, id),
+    CHECK (from_node_id <> to_node_id),
+    CHECK (
+        (road_start_m IS NULL AND road_end_m IS NULL)
+        OR (road_start_m IS NOT NULL AND road_end_m IS NOT NULL)
+    ),
+    FOREIGN KEY (venue_id, from_node_id) REFERENCES guidance_nodes(venue_id, id),
+    FOREIGN KEY (venue_id, to_node_id) REFERENCES guidance_nodes(venue_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_guidance_channels_venue ON guidance_channels(venue_id);
+
+-- A group moves together: unique id within its venue, positive headcount,
+-- registered entry and designated exit.  last_confirmed_node_id is the
+-- position proven by the latest effective receipt (the entry at admission).
+-- DELIVERED groups reached their designated exit and no longer count toward
+-- the five active-group limit.
+CREATE TABLE IF NOT EXISTS guidance_groups (
+    venue_id TEXT NOT NULL REFERENCES guidance_venues(id),
+    id TEXT NOT NULL,
+    headcount INTEGER NOT NULL CHECK (headcount > 0),
+    entry_node_id TEXT NOT NULL,
+    exit_node_id TEXT NOT NULL,
+    last_confirmed_node_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ADMITTED' CHECK (status IN ('ADMITTED', 'DELIVERED')),
+    admitted_operation_id TEXT,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    PRIMARY KEY (venue_id, id),
+    FOREIGN KEY (venue_id, entry_node_id) REFERENCES guidance_nodes(venue_id, id),
+    FOREIGN KEY (venue_id, exit_node_id) REFERENCES guidance_nodes(venue_id, id),
+    FOREIGN KEY (venue_id, last_confirmed_node_id) REFERENCES guidance_nodes(venue_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_guidance_groups_venue_status
+    ON guidance_groups(venue_id, status);
+
+-- One command moves exactly one group along exactly one channel.  While
+-- PENDING the group, the channel (both directions) and the destination
+-- waiting capacity are reserved and the origin quota stays held.  A terminal
+-- receipt is either ARRIVED (at to_node_id, possibly the designated exit) or
+-- RETURNED (back at from_node_id).  The first effective receipt wins; a later
+-- different outcome is rejected by the service.
+CREATE TABLE IF NOT EXISTS guidance_commands (
+    id TEXT PRIMARY KEY,
+    venue_id TEXT NOT NULL REFERENCES guidance_venues(id),
+    group_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    from_node_id TEXT NOT NULL,
+    to_node_id TEXT NOT NULL,
+    headcount INTEGER NOT NULL CHECK (headcount > 0),
+    status TEXT NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'ARRIVED', 'RETURNED')),
+    operation_id TEXT,
+    created_at TEXT NOT NULL,
+    settled_at TEXT,
+    receipt_result TEXT CHECK (
+        receipt_result IS NULL OR receipt_result IN ('ARRIVED', 'RETURNED')
+    ),
+    receipt_confirmed_by TEXT,
+    receipt_note TEXT,
+    receipt_at TEXT,
+    FOREIGN KEY (venue_id, group_id) REFERENCES guidance_groups(venue_id, id),
+    FOREIGN KEY (venue_id, channel_id) REFERENCES guidance_channels(venue_id, id),
+    FOREIGN KEY (venue_id, from_node_id) REFERENCES guidance_nodes(venue_id, id),
+    FOREIGN KEY (venue_id, to_node_id) REFERENCES guidance_nodes(venue_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_guidance_commands_venue ON guidance_commands(venue_id);
+CREATE INDEX IF NOT EXISTS idx_guidance_commands_group ON guidance_commands(venue_id, group_id);
+
+-- Hard resource guarantees at the database level: a group and a venue-scoped
+-- channel can each have at most one live (PENDING) command.  Settling the
+-- command removes the partial-index row and frees the resource.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_guidance_cmd_one_pending_group
+    ON guidance_commands(venue_id, group_id) WHERE status = 'PENDING';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_guidance_cmd_one_pending_channel
+    ON guidance_commands(venue_id, channel_id) WHERE status = 'PENDING';
+
+-- Caller-supplied operation ids for admission and dispatch.  Same
+-- (venue, operation_id) with the same canonical request hash replays the
+-- stored success result; a changed body is a conflict.
+CREATE TABLE IF NOT EXISTS guidance_operations (
+    venue_id TEXT NOT NULL REFERENCES guidance_venues(id),
+    operation_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('ADMIT_GROUP', 'DISPATCH_COMMAND')),
+    request_hash TEXT NOT NULL,
+    response_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (venue_id, operation_id)
+);
 """
 
 
