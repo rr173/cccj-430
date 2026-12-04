@@ -159,6 +159,8 @@ class RoadService:
         if self.rate <= 0:
             raise ValueError("rate_per_meter must be positive")
         self.db.init_schema()
+        # Optional paving subsystem; attached after construction via set_paving_service.
+        self.paving: Any = None
 
     def close(self) -> None:
         # Connections are short-lived; this hook exists for tests/processes.
@@ -238,6 +240,78 @@ class RoadService:
             """,
             (end, start),
         ).fetchall()
+
+    # ---------------------------------------------------- paving material hooks
+
+    def set_paving_service(self, paving: Any) -> None:
+        """Wire the optional paving subsystem used for material conditions."""
+        self.paving = paving
+
+    def _paving(self) -> Optional[Any]:
+        return getattr(self, "paving", None)
+
+    def valid_acceptance_covers(self, conn: sqlite3.Connection, meter: int) -> bool:
+        row = conn.execute(
+            """
+            SELECT 1 FROM acceptances
+            WHERE status = 'VALID' AND start_m <= ? AND end_m > ?
+            LIMIT 1
+            """,
+            (meter, meter),
+        ).fetchone()
+        return row is not None
+
+    def invalidate_acceptances_for_meters(
+        self,
+        conn: sqlite3.Connection,
+        meters: List[int],
+        *,
+        reason: str,
+        source_type: str,
+        source_id: str,
+    ) -> List[str]:
+        """Invalidate every VALID acceptance covering any of ``meters``.
+
+        Runs inside the caller's write transaction (paving mutations call it
+        within their own ``BEGIN IMMEDIATE`` block) and mirrors the inspection
+        invalidation: the acceptance becomes INVALID and its opening plan is
+        immediately invalidated, while historical road events and guarantee
+        ledger entries are deliberately preserved.
+        """
+        if not meters:
+            return []
+        invalidated: List[str] = []
+        ts = utc_now()
+        acceptance_rows = conn.execute(
+            f"""
+            SELECT DISTINCT id FROM acceptances
+            WHERE status = 'VALID'
+              AND ({' OR '.join('(start_m <= ? AND end_m > ?)' for _ in meters)})
+            ORDER BY created_at, id
+            """,
+            [value for meter in meters for value in (meter, meter)],
+        ).fetchall()
+        for row in acceptance_rows:
+            acceptance_id = row["id"]
+            conn.execute(
+                """
+                UPDATE acceptances
+                SET status = 'INVALID', invalid_reason = ?, invalidated_at = ?
+                WHERE id = ?
+                """,
+                (reason, ts, acceptance_id),
+            )
+            conn.execute(
+                """
+                UPDATE opening_plans
+                SET status = 'INVALID', invalidated_at = ?, invalid_reason = ?
+                WHERE acceptance_id = ?
+                  AND status IN ('PLANNED', 'OPENED', 'CLOSED')
+                """,
+                (ts, reason, acceptance_id),
+            )
+            invalidated.append(acceptance_id)
+        return invalidated
 
     # ------------------------------------------------------------ idempotency
 
@@ -707,6 +781,30 @@ class RoadService:
                         ),
                     }
                 )
+
+            # Precast-slab material condition: a meter managed by a paving work
+            # order is acceptable only when a slab is installed and every batch
+            # that could plausibly be installed there has been released.
+            paving = self._paving()
+            if paving is not None:
+                material = paving.material_condition(conn, meter)
+                if material is not None and not material["satisfied"]:
+                    issues.append(
+                        {
+                            "code": "PAVING_MATERIAL_NOT_READY",
+                            "meter": meter,
+                            "work_order_id": material["work_order_id"],
+                            "installed": material["installed"],
+                            "possible_batch_ids": material["possible_batch_ids"],
+                            "blocking_batch_ids": material["blocking_batch_ids"],
+                            "message": (
+                                f"meter {meter} has no installed slab"
+                                if not material["installed"]
+                                else f"meter {meter} may hold an unreleased slab batch: "
+                                f"{material['blocking_batch_ids']}"
+                            ),
+                        }
+                    )
 
         reopenings = self._active_reopenings(conn, start, end)
         for reopening in reopenings:
@@ -1896,6 +1994,14 @@ class RoadService:
                 ).fetchall()
             )
 
+            # Precast paving material condition, when a paving work order manages
+            # this meter.  Unmanaged meters simply have ``paving = None`` and keep
+            # following the pre-existing rules.
+            paving_info: Optional[Dict[str, Any]] = None
+            paving_service = self._paving()
+            if paving_service is not None:
+                paving_info = paving_service.material_condition(conn, meter)
+
             active_reopenings = [r for r in reopenings if r["status"] == "OPEN"]
             blocking_inspections = [
                 i for i in inspections
@@ -1943,6 +2049,20 @@ class RoadService:
                 reason = "valid acceptance exists; waiting for maintainer OPEN receipt"
                 can_open = True
 
+            material_satisfied = None
+            if paving_info is not None:
+                material_satisfied = bool(paving_info["satisfied"])
+                if not material_satisfied and not active_reopenings and not blocking_inspections:
+                    # Surface the material failure explicitly while the ordinary
+                    # acceptance-driven state still reflects that no valid
+                    # acceptance can remain open for this meter.
+                    reason = (
+                        f"{reason}; paving material condition not satisfied"
+                        if valid_acceptances
+                        else "no valid acceptance covers this meter; paving material condition not satisfied"
+                    )
+                    can_open = False
+
             return {
                 "meter": meter,
                 "rate_per_meter": self.rate,
@@ -1955,7 +2075,10 @@ class RoadService:
                     "valid_acceptance_ids": [a["id"] for a in valid_acceptances],
                     "current_open_event_id": current_open_event["id"] if current_open_event else None,
                     "historical_open_events_preserved": any(e["action"] == "OPEN" for e in road_events),
+                    "paving_managed": paving_info is not None,
+                    "paving_material_condition_satisfied": material_satisfied,
                 },
+                "paving": paving_info,
                 "occupancies": occupancies,
                 "completions": completions,
                 "inspections": inspections,

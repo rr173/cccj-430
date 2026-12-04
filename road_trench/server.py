@@ -26,10 +26,12 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from road_trench.errors import ApiError
     from road_trench.guidance import GuidanceService
+    from road_trench.paving import PavingService
     from road_trench.service import DEFAULT_GUARANTEE_PER_METER, RoadService
 else:
     from .errors import ApiError
     from .guidance import GuidanceService
+    from .paving import PavingService
     from .service import DEFAULT_GUARANTEE_PER_METER, RoadService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -57,10 +59,12 @@ class RoadHTTPServer(ThreadingHTTPServer):
         handler_class,
         service: RoadService,
         guidance: GuidanceService | None = None,
+        paving: PavingService | None = None,
     ):
         super().__init__(address, handler_class)
         self.service = service
         self.guidance = guidance
+        self.paving = paving
 
 
 class RoadHandler(BaseHTTPRequestHandler):
@@ -75,6 +79,12 @@ class RoadHandler(BaseHTTPRequestHandler):
         if self.server.guidance is None:  # pragma: no cover - always wired in main
             raise ApiError(500, "GUIDANCE_UNAVAILABLE", "guidance service is not configured")
         return self.server.guidance
+
+    @property
+    def paving(self) -> PavingService:
+        if self.server.paving is None:  # pragma: no cover - always wired in main
+            raise ApiError(500, "PAVING_UNAVAILABLE", "paving service is not configured")
+        return self.server.paving
 
     # ------------------------------------------------------------- transport
 
@@ -187,6 +197,12 @@ class RoadHandler(BaseHTTPRequestHandler):
                     "POST /api/guidance/venues/{venue_id}/groups",
                     "POST /api/guidance/venues/{venue_id}/commands",
                     "POST /api/guidance/commands/{command_id}/receipts",
+                    "POST /api/paving/work-orders",
+                    "GET /api/paving/work-orders",
+                    "GET /api/paving/work-orders/{work_order_id}",
+                    "POST /api/paving/work-orders/{work_order_id}/movements",
+                    "POST /api/paving/work-orders/{work_order_id}/evidence",
+                    "POST /api/paving/work-orders/{work_order_id}/batches/{batch_id}/status",
                 ],
             }
 
@@ -220,6 +236,20 @@ class RoadHandler(BaseHTTPRequestHandler):
         # ------------------------------------------------------- guidance GET
         if path == "/api/guidance/venues":
             return self.guidance.list_venues()
+
+        # --------------------------------------------------------- paving GET
+        if path == "/api/paving/work-orders":
+            return {"work_orders": self.paving.list_work_orders()}
+
+        parts = path.split("/")
+        # /api/paving/work-orders/{work_order_id}
+        if (
+            len(parts) == 5
+            and parts[1] == "api"
+            and parts[2] == "paving"
+            and parts[3] == "work-orders"
+        ):
+            return self.paving.get_work_order(parts[4])
 
         parts = path.split("/")
         # /api/guidance/venues/{venue_id}
@@ -315,6 +345,55 @@ class RoadHandler(BaseHTTPRequestHandler):
             return s.create_road_receipt(payload)
         if path == "/api/guarantee-payments":
             return s.record_guarantee_payment(payload)
+
+        # -------------------------------------------------------- paving POST
+        p = self.paving
+        if path == "/api/paving/work-orders":
+            return p.create_work_order(payload)
+
+        parts = path.split("/")
+        # /api/paving/work-orders/{work_order_id}/movements
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "paving"
+            and parts[3] == "work-orders"
+            and parts[5] == "movements"
+        ):
+            return p.register_movement(parts[4], payload)
+        # /api/paving/work-orders/{work_order_id}/evidence
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "paving"
+            and parts[3] == "work-orders"
+            and parts[5] == "evidence"
+        ):
+            return p.add_evidence(parts[4], payload)
+        # /api/paving/evidence/{evidence_id}/revoke
+        if (
+            len(parts) == 6
+            and parts[1] == "api"
+            and parts[2] == "paving"
+            and parts[3] == "evidence"
+            and parts[5] == "revoke"
+        ):
+            # Work order id is carried in the body for operation scoping.
+            work_order_id = payload.get("work_order_id")
+            if not isinstance(work_order_id, str) or not work_order_id.strip():
+                raise ApiError(400, "VALIDATION_ERROR", "revoke payload requires a work_order_id string")
+            return p.revoke_evidence(work_order_id.strip(), parts[4], payload)
+
+        # /api/paving/work-orders/{work_order_id}/batches/{batch_id}/status
+        if (
+            len(parts) == 8
+            and parts[1] == "api"
+            and parts[2] == "paving"
+            and parts[3] == "work-orders"
+            and parts[5] == "batches"
+            and parts[7] == "status"
+        ):
+            return p.set_batch_status(parts[4], parts[6], payload)
 
         # ------------------------------------------------------ guidance POST
         g = self.guidance
@@ -448,7 +527,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     service = RoadService(args.db, rate_per_meter=args.rate)
     guidance = GuidanceService(service.db, service)
-    server = RoadHTTPServer((args.host, args.port), RoadHandler, service, guidance)
+    paving = PavingService(service.db, service)
+    service.set_paving_service(paving)
+    server = RoadHTTPServer((args.host, args.port), RoadHandler, service, guidance, paving)
 
     def stop_handler(_signum, _frame):
         raise KeyboardInterrupt

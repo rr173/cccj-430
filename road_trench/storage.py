@@ -460,6 +460,139 @@ CREATE TABLE IF NOT EXISTS guidance_operations (
     created_at TEXT NOT NULL,
     PRIMARY KEY (venue_id, operation_id)
 );
+
+-- ============================================================
+-- Precast paving slabs (预制铺面板) batch-tracking work orders
+-- ============================================================
+
+-- A work order registers the managed integer meters (one slab per meter),
+-- the stacks in which slabs are stored, at most two slab batches and the
+-- initial per-stack stock of each batch.  At most four stacks and 16 slabs
+-- per work order.
+CREATE TABLE IF NOT EXISTS paving_work_orders (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED')),
+    max_stacks INTEGER NOT NULL,
+    max_batches INTEGER NOT NULL,
+    max_slabs INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+-- Stacks registered for a work order.  Stacks hold an unordered pile of
+-- physical slabs; only the total count is observable on site.
+CREATE TABLE IF NOT EXISTS paving_stacks (
+    work_order_id TEXT NOT NULL REFERENCES paving_work_orders(id) ON DELETE CASCADE,
+    stack_id TEXT NOT NULL,
+    label TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (work_order_id, stack_id)
+);
+
+-- Managed integer meters of a work order, in registration order.  A meter may
+-- belong to at most one work order (partial unique index) and cannot be added
+-- while a still-VALID acceptance already covers it.
+CREATE TABLE IF NOT EXISTS paving_meters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id TEXT NOT NULL REFERENCES paving_work_orders(id) ON DELETE CASCADE,
+    meter INTEGER NOT NULL CHECK (meter >= 0),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (work_order_id, meter)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_paving_meter_single_work_order
+    ON paving_meters(meter);
+
+-- A slab batch starts PENDING (待放行).  The authority may RELEASE it or
+-- QUARANTINE it (隔离); a quarantined batch may be released again later.
+CREATE TABLE IF NOT EXISTS paving_batches (
+    work_order_id TEXT NOT NULL REFERENCES paving_work_orders(id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL,
+    label TEXT,
+    status TEXT NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'RELEASED', 'QUARANTINED')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (work_order_id, batch_id)
+);
+
+-- Initial stock: how many slabs of a batch were placed in which stack when
+-- the work order was opened.  Batch totals and the work-order slab count are
+-- derived from these rows and never change afterwards.
+CREATE TABLE IF NOT EXISTS paving_initial_stock (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id TEXT NOT NULL REFERENCES paving_work_orders(id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (work_order_id, batch_id) REFERENCES paving_batches(work_order_id, batch_id),
+    FOREIGN KEY (work_order_id, stack_id) REFERENCES paving_stacks(work_order_id, stack_id)
+);
+
+-- Registered physical movements, in actual chronological order.
+--   kind = TRANSFER: stack -> stack (quantity may be > 1)
+--   kind = INSTALL : stack -> meter (always exactly one slab into an empty meter)
+--   kind = REMOVE  : meter -> stack (always exactly one slab, the slab that
+--                    had been installed at that meter)
+-- Locations: a stack uses loc_type 'STACK' + loc_id = stack id; a managed
+-- meter uses loc_type 'METER' + loc_id = the integer meter as text.
+CREATE TABLE IF NOT EXISTS paving_movements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id TEXT NOT NULL REFERENCES paving_work_orders(id) ON DELETE CASCADE,
+    movement_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('TRANSFER', 'INSTALL', 'REMOVE')),
+    from_type TEXT NOT NULL CHECK (from_type IN ('STACK', 'METER')),
+    from_loc TEXT NOT NULL,
+    to_type TEXT NOT NULL CHECK (to_type IN ('STACK', 'METER')),
+    to_loc TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    note TEXT,
+    operation_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_paving_movements_order
+    ON paving_movements(work_order_id, id);
+
+-- Supplementary evidence (凭据) attached to a registered movement.  Each row
+-- states that exactly ``quantity`` slabs of one batch were part of that
+-- movement.  Only one VALID evidence row per (movement, batch); revoking it
+-- keeps the row (REVOKED) so a new evidence for the same pair can be filed.
+CREATE TABLE IF NOT EXISTS paving_evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id TEXT NOT NULL REFERENCES paving_work_orders(id) ON DELETE CASCADE,
+    movement_pk INTEGER NOT NULL REFERENCES paving_movements(id),
+    movement_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    status TEXT NOT NULL DEFAULT 'VALID' CHECK (status IN ('VALID', 'REVOKED')),
+    note TEXT,
+    operation_id TEXT,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoke_operation_id TEXT,
+    FOREIGN KEY (work_order_id, batch_id) REFERENCES paving_batches(work_order_id, batch_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_paving_evidence_one_valid
+    ON paving_evidence(movement_pk, batch_id) WHERE status = 'VALID';
+
+-- Caller-supplied operation ids for every work-order-scoped change.  Same
+-- (work_order, operation_id) with the same canonical request hash replays
+-- the stored result; a changed body or kind is rejected as a conflict.
+CREATE TABLE IF NOT EXISTS paving_operations (
+    work_order_id TEXT NOT NULL REFERENCES paving_work_orders(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    response_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (work_order_id, operation_id)
+);
 """
 
 

@@ -17,6 +17,13 @@
   回执 `ARRIVED/RETURNED` 首次生效、重放不重复、冲突不覆盖，未决指令不因重启或封路失效；
   以「每种未决落定结果下逐组合法通行的最多送达数」的最小值作为保证送达组数，
   接纳要求全员可达、下发要求保证数不下降，并在同一快照中给出各组位置、未决指令、占用/预留、保证数和可下发下一步。
+- 在同一后端上新增**预制铺板批次追溯**子系统（`road_trench/paving.py` + `paving_solver.py`，详见 [PAVING.md](PAVING.md)）：
+  铺板工单登记纳管整数米位（每米一块）、最多 4 个堆位、最多 2 个批次（板总数 ≤16）及初始堆位库存；
+  按实际先后登记堆位间搬运、取板安装到空米位、拆板退回堆位，均不得超出来源库存；
+  核验人可对移动补交/撤销“某批恰有几块”的凭据，凭据使整份记录无批次分配解时拒绝并保留原状态；
+  精确枚举所有可行批次分配，给出各已铺米位可能批号与未放行批次占板的最小/最大值（即最多需备替换板数）；
+  纳管米位须已安装且所有可能批次均放行才满足材料条件，材料失效在同一事务内使相关有效验收与开放计划失效
+  （历史通行回执与担保账项保留），恢复后须重新验收；工单内变更用调用方操作编号幂等，全部状态随重启持久化。
 
 ## 运行
 
@@ -108,6 +115,25 @@ python3 sample_guidance.py
 python3 -m unittest tests.test_guidance -v
 ```
 
+### 预制铺板批次追溯（混堆补证与隔离替换）
+
+```bash
+python3 sample_paving.py
+```
+
+该脚本在临时目录启动真实 HTTP 服务（含一次进程重启），用 30 项检查演示铺板接口（详见 [PAVING.md](PAVING.md)）：
+
+1. 两批外观相同的板混堆后铺到两处米位：无凭据时两处米位批号均不可区分、材料条件均不满足、最多备 2 块替换板；
+2. 事后补证锁定第一处米位为已放行批次：该米位验收资格恢复、第二处米位被迫为待放行批次仍被拒绝，最坏替换数降为 1；
+3. 隔离使有效验收与开放计划在同一事务失效而历史 OPEN 回执和担保账项保留，材料恢复后须重新验收且担保不重复释放；
+4. 无解凭据被拒绝且原状态保留、操作编号重放/同号改内容冲突、库存与空米位校验、重启后工单/移动/凭据/操作编号继续可用。
+
+铺板规则单元/HTTP 测试：
+
+```bash
+python3 -m unittest tests.test_paving -v
+```
+
 导行接口一览（完整调用说明与保证算法见 [GUIDANCE.md](GUIDANCE.md)）：
 
 | 方法 | 路径 | 作用 |
@@ -160,6 +186,13 @@ python3 -m unittest discover -s /workspace/tests -v
 | GET | `/api/meters/{meter}` | 按单个整数米查询完整快照 |
 | GET | `/api/segments/{start_m}/{end_m}` | 按半开米段查询，含每米状态和汇总 |
 | GET | `/api/segments?start_m=0&end_m=4` | 同上的查询参数形式 |
+| POST | `/api/paving/work-orders` | 开立预制铺板工单（纳管米位/堆位/批次/初始库存） |
+| GET | `/api/paving/work-orders` | 铺板工单列表 |
+| GET | `/api/paving/work-orders/{id}` | 工单快照：堆位实物总数、米位可能批号、未放行上下界、替换板上限 |
+| POST | `/api/paving/work-orders/{id}/movements` | 登记堆位搬运/安装/拆回（调用方操作编号幂等） |
+| POST | `/api/paving/work-orders/{id}/evidence` | 为已登记移动补交批次凭据（无解则拒绝并保留原状态） |
+| POST | `/api/paving/evidence/{evidence_id}/revoke` | 撤销一条已录凭据 |
+| POST | `/api/paving/work-orders/{id}/batches/{batch_id}/status` | 批次放行/隔离/重新放行 |
 
 ## 典型调用流程
 
@@ -370,15 +403,20 @@ curl -s 'http://127.0.0.1:8080/api/segments?start_m=0&end_m=4' | python3 -m json
 road_trench/
   __init__.py
   errors.py       # API 错误类型
-  storage.py      # SQLite schema、连接和事务（含 guidance_* 导行表）
-  service.py      # 全部业务规则、台账和查询快照（含连接内道路 OPEN 判定）
+  storage.py      # SQLite schema、连接和事务（含 guidance_* 导行表与 paving_* 铺板表）
+  service.py      # 全部业务规则、台账和查询快照（含连接内道路 OPEN 判定与铺板材料条件闸门）
   guidance.py     # 现场导行：布局/小组/指令/回执、保证送达 oracle 与 HTTP 业务
+  paving_solver.py# 预制铺板：纯批次分配求解器（可行终态枚举、可能批号、未放行上下界）
+  paving.py       # 预制铺板：工单/移动/凭据/批次服务、材料条件与验收失效联动
   server.py       # 标准库 HTTP 路由和启动入口
 sample_concurrency.py   # 可复现并发验收 + 巡检更正样例
 sample_guidance.py      # 现场导行可复现演示（交叉锁/封路回执/重启，45 项检查）
+sample_paving.py        # 预制铺板可复现演示（混堆补证改变两处米位验收资格/隔离失效/重启，30 项检查）
 verify_restart.py       # 进程重启持久化验证
 GUIDANCE.md             # 现场导行接口调用说明与保证算法
+PAVING.md               # 预制铺板批次追溯接口调用说明与求解/材料条件规则
 tests/test_service_rules.py
 tests/test_guidance.py   # 导行规则、oracle、HTTP、并发与重启测试
+tests/test_paving.py     # 铺板求解器、服务规则、验收联动、并发不变量与重启/HTTP 测试
 README.md
 ```

@@ -710,7 +710,13 @@ class GuidanceHTTPTests(unittest.TestCase):
         db_path = Path(cls.tmp.name) / "http.db"
         cls.road = RoadService(str(db_path))
         cls.guidance = GuidanceService(cls.road.db, cls.road)
-        cls.server = RoadHTTPServer(("127.0.0.1", 0), RoadHandler, cls.road, cls.guidance)
+        from road_trench.paving import PavingService
+
+        cls.paving = PavingService(cls.road.db, cls.road)
+        cls.road.set_paving_service(cls.paving)
+        cls.server = RoadHTTPServer(
+            ("127.0.0.1", 0), RoadHandler, cls.road, cls.guidance, cls.paving
+        )
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
